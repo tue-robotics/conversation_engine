@@ -14,6 +14,14 @@ from action_server import Client, TaskOutcome
 from grammar_parser import cfgparser
 from ner_model.parser import NERParser
 
+#: The parsers that can turn a command into a task for the action server
+PARSER_NER = "ner"  # the BERT model of the ner_model package, with its entity linker
+PARSER_LLM = "llm"  # a language model, action_server.llm
+PARSERS = (PARSER_NER, PARSER_LLM)
+
+#: With the llm parser: how many questions are asked about one command before giving up
+MAX_FOLLOW_UPS = 3
+
 
 def sanitize_text(txt):
     stripped = "".join(c for c in txt if c not in """!.,:'?`~@#$%^&*()+=-/\></*-+""")
@@ -257,7 +265,8 @@ class ConversationEngine(object):
     - user_to_robot_text to accept text from the user
     """
 
-    def __init__(self, action_client, grammar, command_target, give_examples=True):
+    def __init__(self, action_client, grammar, command_target, give_examples=True, parser=PARSER_NER,
+                 llm_fallback_to_ner=True, llm_planner=None):
         """
         Initialize a new ConversationEngine for the given robot, using some grammar with a command_target.
         Indicate whether to give examples of thins to say to the user via give_examples
@@ -275,7 +284,17 @@ class ConversationEngine(object):
         :param give_examples: Include examples when talking with the user.
             These are randomly generated from the active part of the grammar
         :type give_examples: bool
+        :param parser: what turns a command into a task for the action server: PARSER_NER (the NER model) or
+            PARSER_LLM (a language model, see action_server.llm)
+        :type parser: str
+        :param llm_fallback_to_ner: with the llm parser, parse a command with the NER model when the language model
+            cannot be used
+        :type llm_fallback_to_ner: bool
+        :param llm_planner: with the llm parser, the planner to use; default the one configured for action_server.llm
+        :type llm_planner: action_server.llm.LLMPlanner
         """
+        if parser not in PARSERS:
+            raise ValueError("Unknown parser '{}', choose from: {}".format(parser, ", ".join(PARSERS)))
 
         self._state = ConversationState()
 
@@ -289,7 +308,33 @@ class ConversationEngine(object):
 
         self._latest_feedback = None
 
-        rospy.logdebug("Started conversation engine")
+        self._llm_fallback_to_ner = llm_fallback_to_ner
+        self._llm_planner = None
+        if parser == PARSER_LLM:
+            self._llm_planner = llm_planner or self._create_llm_planner()
+        # With the llm parser: the command being handled, and what was asked and answered about it since
+        self._command = None
+        self._follow_ups = []
+        self._question = None
+
+        rospy.loginfo("Started conversation engine with the {} parser".format(
+            PARSER_LLM if self._llm_planner else PARSER_NER))
+
+    def _create_llm_planner(self):
+        """
+        :return: the planner configured for action_server.llm; None, so the NER model is used, when it cannot be
+            made and llm_fallback_to_ner is set
+        """
+        try:
+            # Imported here, so the engine also works with an action_server that has no llm package
+            from action_server.llm import LLMPlanner
+            return LLMPlanner.from_settings()
+        except Exception as e:
+            if not self._llm_fallback_to_ner:
+                raise
+            rospy.logerr("The llm parser cannot be used, using the ner parser instead. {}: {}".format(
+                type(e).__name__, e))
+            return None
 
     def user_to_robot_text(self, text):
         """
@@ -385,6 +430,9 @@ class ConversationEngine(object):
     def _start_new_conversation(self):
         self._state = ConversationState()
         self._latest_feedback = None
+        self._command = None
+        self._follow_ups = []
+        self._question = None
         self._say_ready_for_command()  # This is assuming the state machine is back online when a command is received
         self._start_wait_for_command(self._grammar, self._command_target)
 
@@ -394,6 +442,64 @@ class ConversationEngine(object):
         """
         rospy.loginfo("_handle_command('{}')".format(text))
 
+        if self._llm_planner is not None:
+            self._command = text
+            self._follow_ups = []
+            self._plan_with_llm()
+        else:
+            self._handle_command_with_ner(text)
+
+    def _plan_with_llm(self):
+        """
+        Let the language model plan the command, with the answers the user gave so far, and act on its plan:
+        send the task, ask the user what is unclear, or tell the user why it cannot be done.
+        """
+        try:
+            plan = self._llm_planner.plan(self._command, self._follow_ups)
+        except Exception as e:
+            # Whatever goes wrong with the language model, the robot has to stay in the conversation
+            rospy.logerr("LLM planning of '{}' failed. {}: {}".format(self._command, type(e).__name__, e))
+            command, is_first_turn = self._command, not self._follow_ups
+            self._command = None
+            if is_first_turn and self._llm_fallback_to_ner:
+                rospy.logwarn("Parsing '{}' with the NER model instead".format(command))
+                self._handle_command_with_ner(command)
+            else:
+                self._say_to_user("Sorry, I could not work that out. Please give me the command again.")
+                self._start_new_conversation()
+            return
+
+        if plan.ok:
+            # The reply tells what the robot is going to do, and what it replaced ("a coke instead of a pepsi")
+            if plan.reply:
+                self._say_to_user(plan.reply)
+            self._state.initialize_semantics(plan.recipe)
+            self._action_client.send_async_task(str(self._state.current_semantics),
+                                                done_cb=self._done_cb,
+                                                feedback_cb=self._feedback_cb)
+            rospy.loginfo("Task sent: {}".format(self._state.current_semantics))
+
+            self._state.wait_for_robot()
+        elif plan.status == "needs_clarification":
+            if len(self._follow_ups) >= MAX_FOLLOW_UPS:
+                self._say_to_user("Sorry, I still do not understand what you want. "
+                                  "Please give me the command again.")
+                self._start_new_conversation()
+                return
+
+            # The reply is the question to ask. The user can answer in any words, so the whole grammar applies.
+            self._question = plan.reply
+            self._state.wait_for_user(target=self._command_target, missing_field=None)
+            self._on_request_missing_information(plan.reply, self._grammar, self._command_target)
+        else:
+            # Not something the robot can do; the reply says why
+            self._say_to_user(plan.reply)
+            self._start_new_conversation()
+
+    def _handle_command_with_ner(self, text):
+        """
+        Parse text into goal semantics with the NER model, send to action_server
+        """
         try:
             ner_parser = NERParser.fromstring("")
             semantics = ner_parser.parse(self._command_target, text)
@@ -428,6 +534,12 @@ class ConversationEngine(object):
         Parse text into additional info according to grammar & target received from action_server result
         """
         rospy.loginfo("_handle_additional_info('{}')".format(text))
+
+        if self._command is not None:
+            # The language model plans the whole command again, now with this answer
+            self._follow_ups.append((self._question, text))
+            self._plan_with_llm()
+            return
 
         words = text.strip().split(" ")
         try:
@@ -526,6 +638,13 @@ class ConversationEngine(object):
             rospy.loginfo("Action needs more info from user")
 
             sentence = "".join(task_outcome.messages)
+            if self._command is not None and len(self._follow_ups) >= MAX_FOLLOW_UPS:
+                self._say_to_user("Sorry, I still do not know enough to do that. Please give me the command again.")
+                self._start_new_conversation()
+                return
+
+            # With the llm parser, the answer to this question goes to the language model with the command
+            self._question = sentence
             target = self._get_grammar_target(task_outcome.missing_field)
             self._state.wait_for_user(target=target,
                                       missing_field=task_outcome.missing_field)
@@ -594,7 +713,8 @@ class ConversationEngine(object):
     def _on_request_missing_information(self, description, grammar, target):
         rospy.loginfo("_request_missing_information('{}', '{}...', '{}')".format(description, grammar[:10], target))
 
-        if self.give_examples:
+        # The language model takes any answer, so an example from the grammar would only narrow what the user says
+        if self.give_examples and self._command is None:
             example = self._parser.get_random_sentence(self._state.target)
             description += " For example: '{}'".format(example)
         self._say_to_user(description)
@@ -621,11 +741,12 @@ class ConversationEngine(object):
 
 
 class ConversationEngineUsingTopic(ConversationEngine):
-    def __init__(self, robot_name, grammar, command_target):
+    def __init__(self, robot_name, grammar, command_target, parser=PARSER_NER, llm_fallback_to_ner=True):
 
         client = Client(robot_name)
 
-        super(ConversationEngineUsingTopic, self).__init__(client, grammar, command_target)
+        super(ConversationEngineUsingTopic, self).__init__(client, grammar, command_target, parser=parser,
+                                                           llm_fallback_to_ner=llm_fallback_to_ner)
 
         self._user_to_robot_sub = rospy.Subscriber("user_to_robot", String, self.user_to_robot_msg)
         self._robot_to_user_pub = rospy.Publisher("robot_to_user", String, queue_size=10)

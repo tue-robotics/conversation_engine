@@ -11,6 +11,10 @@ def main():
     command_target = rospy.get_param("~command_target", None)  # Node of the grammar tree to parse up to.
     # Challenge to load grammar and command_target from if `grammar` and `command_target` are empty
     challenge = rospy.get_param("~challenge", None)
+    # What turns a command into a task: `ner` (the NER model) or `llm` (a language model, see action_server.llm)
+    parser = rospy.get_param("~parser", "ner")
+    # With `llm`: parse a command with the NER model when the language model cannot be used
+    llm_fallback_to_ner = rospy.get_param("~llm_fallback_to_ner", True)
 
     if grammar and command_target and challenge:
         rospy.logfatal("Specify either `grammar` and `command_target` or only `challenge`, not all three")
@@ -39,7 +43,8 @@ def main():
         command_target = knowledge.grammar_target
 
     rospy.loginfo("Starting conversation engine with robot {}".format(robot))
-    _ = ConversationEngineUsingTopic(robot, grammar, command_target=command_target)
+    _ = ConversationEngineUsingTopic(robot, grammar, command_target=command_target, parser=parser,
+                                     llm_fallback_to_ner=llm_fallback_to_ner)
 
     rospy.loginfo("Conversation engine started")
     rospy.spin()
