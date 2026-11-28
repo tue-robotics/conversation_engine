@@ -631,7 +631,7 @@ class ConversationEngine(object):
 
         if task_outcome.succeeded:
             rospy.loginfo("Action succeeded")
-            self._on_task_successful(" ".join(task_outcome.messages))
+            self._on_task_successful(task_outcome.report)
 
             self._start_new_conversation()
         elif task_outcome.result == TaskOutcome.RESULT_MISSING_INFORMATION:
@@ -650,16 +650,18 @@ class ConversationEngine(object):
                                       missing_field=task_outcome.missing_field)
             self._on_request_missing_information(sentence, self._grammar, target)
 
-        elif task_outcome.result == TaskOutcome.RESULT_TASK_EXECUTION_FAILED:
+        elif task_outcome.result in (TaskOutcome.RESULT_TASK_EXECUTION_FAILED,
+                                     TaskOutcome.RESULT_TASK_CONFIGURATION_FAILED):
             rospy.loginfo("Action execution failed")
 
-            self._on_task_outcome_failed("".join(task_outcome.messages))
+            # What was done, what failed and why, and what HERO holds (built from the outcomes of the steps)
+            self._on_task_outcome_failed(task_outcome.report)
 
             self._start_new_conversation()
 
         elif task_outcome.result == TaskOutcome.RESULT_UNKNOWN:
             rospy.loginfo("Action result: unknown")
-            self._on_task_outcome_unknown("".join(task_outcome.messages))
+            self._on_task_outcome_unknown(task_outcome.report)
 
             self._start_new_conversation()
 
