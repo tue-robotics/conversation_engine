@@ -11,10 +11,13 @@ GRAMMAR = "T -> yes | no"
 
 
 class FakePlan(object):
-    def __init__(self, status, reply, recipe=None):
+    def __init__(self, status, reply, recipe=None, assessment=""):
         self.status = status
         self.reply = reply
+        self.assessment = assessment
         self.recipe = recipe or {"actions": []}
+        self.answer = {"status": status, "reply": reply,
+                       "steps": [{"action": a["action"]} for a in self.recipe["actions"]]}
 
     @property
     def ok(self):
@@ -30,9 +33,11 @@ class FakePlanner(object):
     def __init__(self, *plans):
         self._plans = list(plans)
         self.requests = []
+        self.histories = []  # what happened, per request: list of ExecutedTask
 
-    def plan(self, command, follow_ups=()):
+    def plan(self, command, follow_ups=(), history=()):
         self.requests.append((command, list(follow_ups)))
+        self.histories.append(list(history))
         plan = self._plans.pop(0)
         if isinstance(plan, Exception):
             raise plan
@@ -207,3 +212,133 @@ class ParserChoiceTests(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+# Replanning (increment 3e): a failed task of the language model's plan is planned again with what happened
+
+from action_server_msgs.msg import EntityRef, Holding, StepOutcome  # noqa: E402
+
+PICK_UP_APPLE = {"action": "pick-up", "object": {"type": "apple"}, "source-location": {"id": "dinner_table"}}
+PLACE_APPLE = {"action": "place", "object": {"type": "apple"}, "target-location": {"id": "cabinet"}}
+
+
+def step(action, reason=""):
+    """The outcome of a step: succeeded when no reason is given"""
+    return StepOutcome(action=action, succeeded=not reason, reason=reason)
+
+
+def failed(*outcomes, configuration=False, held=()):
+    """A task that failed, with the outcomes of its steps"""
+    result = TaskOutcome.RESULT_TASK_CONFIGURATION_FAILED if configuration else TaskOutcome.RESULT_TASK_EXECUTION_FAILED
+    return TaskOutcome(result, [], outcomes=list(outcomes),
+                       held=[Holding(arm="arm_center", entity=EntityRef(id=h, type=h)) for h in held])
+
+
+def succeeded():
+    return TaskOutcome(TaskOutcome.RESULT_SUCCEEDED, ["Done."])
+
+
+class ReplanningTests(unittest.TestCase):
+    def test_a_failed_task_is_told_and_planned_again_with_what_happened(self):
+        planner = FakePlanner(ok("I will get the apple.", PICK_UP_APPLE), ok("I will try once more.", PICK_UP_APPLE))
+        engine = Engine(planner)
+        engine.user_to_robot_text("get the apple")
+
+        engine._done_cb(failed(step("find"), step("pick-up", "grasp_failed")))
+
+        self.assertEqual(2, len(engine.sent_recipes()))
+        self.assertEqual([["find", "pick-up"]], [[o.action for o in t.outcomes] for t in planner.histories[1]])
+        # first the honest report of the failure, then what HERO tries now
+        report = "I could not grasp it. I am not holding anything."
+        self.assertLess(engine.said.index(report), engine.said.index("I will try once more."))
+        self.assertEqual(ConversationState.WAIT_FOR_ROBOT, engine.state)
+
+        engine._done_cb(succeeded())
+        self.assertEqual(ConversationState.IDLE, engine.state)
+
+    def test_the_assessment_of_a_replan_is_logged(self):
+        replan = ok("I will look in the closet.", PICK_UP_APPLE)
+        replan.assessment = "The apple was not on the cabinet; apples are also kept in the closet."
+        engine = Engine(FakePlanner(ok("I will get the apple.", PICK_UP_APPLE), replan))
+        engine.user_to_robot_text("get the apple")
+        with mock.patch("conversation_engine.engine.rospy.loginfo") as loginfo:
+            engine._done_cb(failed(step("find", "not_found")))
+        self.assertIn(mock.call("Assessment: " + replan.assessment), loginfo.call_args_list)
+
+    def test_a_full_gripper_refused_at_set_up_is_planned_again(self):
+        planner = FakePlanner(ok("I will get the apple.", PICK_UP_APPLE),
+                              ok("I will put the coke away first.", PLACE_APPLE, PICK_UP_APPLE))
+        engine = Engine(planner)
+        engine.user_to_robot_text("get the apple")
+        engine._done_cb(failed(step("pick-up", "gripper_full"), configuration=True, held=["coke"]))
+        self.assertEqual(["coke"], [h.entity.type for h in planner.histories[1][-1].held])
+        self.assertEqual(2, len(engine.sent_recipes()))
+
+    def test_no_replan_after_a_cancel_a_crash_or_something_not_possible(self):
+        for reason in ("cancelled", "crashed", "not_possible"):
+            planner = FakePlanner(ok("I will get the apple.", PICK_UP_APPLE))
+            engine = Engine(planner)
+            engine.user_to_robot_text("get the apple")
+            engine._done_cb(failed(step("pick-up", reason)))
+            self.assertEqual(1, len(planner.requests), reason)
+            self.assertEqual(ConversationState.IDLE, engine.state, reason)
+
+    def test_the_same_failure_twice_in_a_row_ends_the_command(self):
+        planner = FakePlanner(ok("I will get the apple.", PICK_UP_APPLE), ok("Once more.", PICK_UP_APPLE))
+        engine = Engine(planner)
+        engine.user_to_robot_text("get the apple")
+        engine._done_cb(failed(step("pick-up", "grasp_failed")))
+        engine._done_cb(failed(step("pick-up", "grasp_failed")))  # the same step fails the same way
+        self.assertEqual(2, len(planner.requests))
+        self.assertEqual(ConversationState.IDLE, engine.state)
+
+    def test_two_replans_without_progress_at_most(self):
+        planner = FakePlanner(*[ok("Trying.", PICK_UP_APPLE)] * 4)
+        engine = Engine(planner)
+        engine.user_to_robot_text("get the apple")
+        engine._done_cb(failed(step("find", "not_found")))
+        engine._done_cb(failed(step("find", "unreachable")))
+        engine._done_cb(failed(step("find", "timeout")))  # a third failure without any step succeeding
+        self.assertEqual(3, len(planner.requests))
+        self.assertEqual(ConversationState.IDLE, engine.state)
+
+    def test_progress_starts_the_count_again_but_five_replans_is_the_limit(self):
+        planner = FakePlanner(*[ok("Trying.", PICK_UP_APPLE)] * 8)
+        engine = Engine(planner)
+        engine.user_to_robot_text("get the apple")
+        for attempt in range(engine_module.MAX_REPLANS_PER_COMMAND + 1):
+            # every task gets a step further, and fails for another reason than the one before
+            engine._done_cb(failed(step("find"), step("pick-up", ("grasp_failed", "timeout")[attempt % 2])))
+        self.assertEqual(engine_module.MAX_REPLANS_PER_COMMAND + 1, len(planner.requests))
+        self.assertEqual(ConversationState.IDLE, engine.state)
+
+    def test_a_question_while_replanning_is_not_a_replan_and_keeps_what_happened(self):
+        planner = FakePlanner(ok("I will get the apple.", PICK_UP_APPLE),
+                              FakePlan("needs_clarification", "Where else should I look?"),
+                              ok("I will look in the cabinet.", PICK_UP_APPLE))
+        engine = Engine(planner)
+        engine.user_to_robot_text("get the apple")
+        engine._done_cb(failed(step("find", "not_found")))
+        self.assertEqual(ConversationState.WAIT_FOR_USER, engine.state)
+        engine.user_to_robot_text("in the cabinet")
+        self.assertEqual(1, len(planner.histories[2]))  # what happened is still told with the answer
+        self.assertEqual(1, engine._replans)
+        self.assertEqual(ConversationState.WAIT_FOR_ROBOT, engine.state)
+
+    def test_unsupported_after_a_failure_ends_the_command_with_the_reason(self):
+        planner = FakePlanner(ok("I will get the apple.", PICK_UP_APPLE),
+                              FakePlan("unsupported", "I cannot find an apple anywhere."))
+        engine = Engine(planner)
+        engine.user_to_robot_text("get the apple")
+        engine._done_cb(failed(step("find", "not_found")))
+        self.assertIn("I cannot find an apple anywhere.", engine.said)
+        self.assertEqual(ConversationState.IDLE, engine.state)
+
+    def test_a_new_command_starts_without_the_previous_ones_history(self):
+        planner = FakePlanner(ok("I will get the apple.", PICK_UP_APPLE), FakePlan("unsupported", "No."),
+                              ok("I will get the apple.", PICK_UP_APPLE))
+        engine = Engine(planner)
+        engine.user_to_robot_text("get the apple")
+        engine._done_cb(failed(step("find", "not_found")))
+        engine.user_to_robot_text("get the apple")
+        self.assertEqual([], planner.histories[2])

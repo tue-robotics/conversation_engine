@@ -11,6 +11,8 @@ from std_msgs.msg import String
 
 # TU/e Robotics
 from action_server import Client, TaskOutcome
+from action_server.outcomes import (GRASP_FAILED, GRIPPER_FULL, NO_ANSWER, NOT_FOUND, PERSON_LOST, PLACE_FAILED,
+                                    TIMEOUT, UNREACHABLE)
 from grammar_parser import cfgparser
 from ner_model.parser import NERParser
 
@@ -21,6 +23,14 @@ PARSERS = (PARSER_NER, PARSER_LLM)
 
 #: With the llm parser: how many questions are asked about one command before giving up
 MAX_FOLLOW_UPS = 3
+
+# Replanning a command whose task failed (tue_robocup challenge_gpsr/doc/LLM_PLANNING_DISCUSSION.md 5d, increment 3e)
+#: The reasons a different plan can help with; not cancelled (the user stopped it), crashed (a bug) or not_possible
+REPLAN_REASONS = (NOT_FOUND, UNREACHABLE, GRASP_FAILED, PLACE_FAILED, GRIPPER_FULL, PERSON_LOST, NO_ANSWER, TIMEOUT)
+#: Replans in a row while no step succeeds; a step that succeeds starts the count again
+MAX_REPLANS_WITHOUT_PROGRESS = 2
+#: Replans of one command in all
+MAX_REPLANS_PER_COMMAND = 5
 
 
 def sanitize_text(txt):
@@ -316,6 +326,7 @@ class ConversationEngine(object):
         self._command = None
         self._follow_ups = []
         self._question = None
+        self._reset_replanning()
 
         rospy.loginfo("Started conversation engine with the {} parser".format(
             PARSER_LLM if self._llm_planner else PARSER_NER))
@@ -427,12 +438,24 @@ class ConversationEngine(object):
                                          "Oops, sorry",
                                          "OK, I'll stop"]))
 
+    def _reset_replanning(self):
+        """Forget the tasks of the previous command: what ran, the plan sent last and the replan counts"""
+        #: The tasks of this command that ran and failed (action_server.llm.ExecutedTask), oldest first
+        self._executed = []
+        #: The plan of the task that runs now (action_server.llm.Plan), None with the NER parser
+        self._running_plan = None
+        self._replans = 0
+        self._replans_without_progress = 0
+        #: (action, reason) of the step that failed last, to see a plan fail the same way again
+        self._last_failure = None
+
     def _start_new_conversation(self):
         self._state = ConversationState()
         self._latest_feedback = None
         self._command = None
         self._follow_ups = []
         self._question = None
+        self._reset_replanning()
         self._say_ready_for_command()  # This is assuming the state machine is back online when a command is received
         self._start_wait_for_command(self._grammar, self._command_target)
 
@@ -445,6 +468,7 @@ class ConversationEngine(object):
         if self._llm_planner is not None:
             self._command = text
             self._follow_ups = []
+            self._reset_replanning()
             self._plan_with_llm()
         else:
             self._handle_command_with_ner(text)
@@ -455,11 +479,12 @@ class ConversationEngine(object):
         send the task, ask the user what is unclear, or tell the user why it cannot be done.
         """
         try:
-            plan = self._llm_planner.plan(self._command, self._follow_ups)
+            plan = self._llm_planner.plan(self._command, self._follow_ups, self._executed)
         except Exception as e:
             # Whatever goes wrong with the language model, the robot has to stay in the conversation
             rospy.logerr("LLM planning of '{}' failed. {}: {}".format(self._command, type(e).__name__, e))
-            command, is_first_turn = self._command, not self._follow_ups
+            # The NER model only takes a fresh command: not an answer, and not what is left after a failed task
+            command, is_first_turn = self._command, not self._follow_ups and not self._executed
             self._command = None
             if is_first_turn and self._llm_fallback_to_ner:
                 rospy.logwarn("Parsing '{}' with the NER model instead".format(command))
@@ -469,11 +494,15 @@ class ConversationEngine(object):
                 self._start_new_conversation()
             return
 
+        if self._executed and plan.assessment:
+            rospy.loginfo("Assessment: {}".format(plan.assessment))
+
         if plan.ok:
             # The reply tells what the robot is going to do, and what it replaced ("a coke instead of a pepsi")
             if plan.reply:
                 self._say_to_user(plan.reply)
             self._state.initialize_semantics(plan.recipe)
+            self._running_plan = plan
             self._action_client.send_async_task(str(self._state.current_semantics),
                                                 done_cb=self._done_cb,
                                                 feedback_cb=self._feedback_cb)
@@ -653,6 +682,8 @@ class ConversationEngine(object):
         elif task_outcome.result in (TaskOutcome.RESULT_TASK_EXECUTION_FAILED,
                                      TaskOutcome.RESULT_TASK_CONFIGURATION_FAILED):
             rospy.loginfo("Action execution failed")
+            if self._replan(task_outcome):
+                return
 
             # What was done, what failed and why, and what HERO holds (built from the outcomes of the steps)
             self._on_task_outcome_failed(task_outcome.report)
@@ -670,6 +701,48 @@ class ConversationEngine(object):
             self._say_to_user("".join(task_outcome.messages))
 
             self._start_new_conversation()
+
+    def _replan(self, task_outcome):
+        """
+        After a task of the language model's plan failed: tell the user what happened, and let the model plan what is
+        left of the command with what happened (action_server.llm.describe_history), within the replan budget.
+
+        Example: "bring me an apple from the dinner table", the grasp fails -> HERO says "I found a apple. I tried to
+        pick it up, but my gripper is empty. I am not holding anything.", the model plans another try, HERO says its
+        reply and sends the new task.
+
+        :param task_outcome: TaskOutcome of the failed task
+        :return: True when the command goes on with a new plan (or a question), False when it ends here
+        """
+        if self._running_plan is None or self._command is None:
+            return False  # the NER parser, or no command of the language model
+        failed = next((o for o in task_outcome.outcomes if not o.succeeded), None)
+        if failed is None or failed.reason not in REPLAN_REASONS:
+            return False
+        from action_server.llm import ExecutedTask  # here: the llm package is only needed with the llm parser
+        self._executed.append(ExecutedTask(self._running_plan.answer.get("steps", []), list(task_outcome.outcomes),
+                                           list(task_outcome.held)))
+        self._running_plan = None
+
+        progress = any(o.succeeded for o in task_outcome.outcomes)
+        if progress:
+            self._replans_without_progress = 0
+        failure = (failed.action, failed.reason)
+        repeated, self._last_failure = failure == self._last_failure and not progress, failure
+        if repeated or self._replans >= MAX_REPLANS_PER_COMMAND or \
+                self._replans_without_progress >= MAX_REPLANS_WITHOUT_PROGRESS:
+            rospy.loginfo("No replan of '{}': {} {} {}".format(
+                self._command, failed.action, failed.reason,
+                "again" if repeated else "after {} replans".format(self._replans)))
+            return False
+
+        self._replans += 1
+        self._replans_without_progress += 1
+        rospy.loginfo("Replan {}/{} of '{}': {} {}".format(
+            self._replans, MAX_REPLANS_PER_COMMAND, self._command, failed.action, failed.reason))
+        self._say_to_user(task_outcome.report)
+        self._plan_with_llm()
+        return True
 
     def _feedback_cb(self, feedback):
         self._latest_feedback = feedback
