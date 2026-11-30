@@ -34,10 +34,12 @@ class FakePlanner(object):
         self._plans = list(plans)
         self.requests = []
         self.histories = []  # what happened, per request: list of ExecutedTask
+        self.memories = []  # the earlier commands, per request: list of RememberedCommand
 
-    def plan(self, command, follow_ups=(), history=()):
+    def plan(self, command, follow_ups=(), history=(), memory=(), anchors=None):
         self.requests.append((command, list(follow_ups)))
         self.histories.append(list(history))
+        self.memories.append(list(memory))
         plan = self._plans.pop(0)
         if isinstance(plan, Exception):
             raise plan
@@ -342,3 +344,141 @@ class ReplanningTests(unittest.TestCase):
         engine._done_cb(failed(step("find", "not_found")))
         engine.user_to_robot_text("get the apple")
         self.assertEqual([], planner.histories[2])
+
+
+class MemoryTests(unittest.TestCase):
+    """Memory across commands (LLM_PLANNING_DISCUSSION.md 5d, 3f): what is kept, told to the planner and forgotten"""
+
+    def test_a_finished_command_is_told_with_the_next_one(self):
+        planner = FakePlanner(ok("I will get the apple.", PICK_UP_APPLE),
+                              FakePlan("unsupported", "I found no apple."),  # the replan gives up
+                              ok("I will get a banana.", PICK_UP_APPLE))
+        engine = Engine(planner)
+        engine.user_to_robot_text("get the apple")
+        engine._done_cb(failed(step("find", "not_found")))
+        engine.user_to_robot_text("a banana then")
+
+        self.assertEqual([], planner.memories[0])
+        remembered = planner.memories[-1]
+        self.assertEqual(["get the apple"], [r.command for r in remembered])
+        self.assertEqual([{"action": "pick-up"}], remembered[0].steps)
+        self.assertEqual(["find"], [o.action for o in remembered[0].outcomes])
+        self.assertEqual('failed (not_found); then: "I found no apple."', remembered[0].result)
+
+    def test_a_command_the_robot_cannot_do_is_remembered_with_its_reply(self):
+        planner = FakePlanner(FakePlan("unsupported", "I do not know a stapler."), ok("I will get the sponge.", NAVIGATE))
+        engine = Engine(planner)
+        engine.user_to_robot_text("bring me the stapler")
+        engine.user_to_robot_text("then the sponge")
+        remembered = planner.memories[-1][0]
+        self.assertEqual(([], [], None, 'not done: "I do not know a stapler."'),
+                         (remembered.steps, remembered.outcomes, remembered.held, remembered.result))
+
+    def test_a_command_of_the_ner_parser_is_remembered_without_steps(self):
+        planner = FakePlanner(RuntimeError("no network"), ok("I will go.", NAVIGATE))
+        engine = Engine(planner)
+        with mock.patch.object(engine_module, "NERParser") as ner:
+            ner.fromstring.return_value.parse.return_value = {"actions": [NAVIGATE]}
+            engine.user_to_robot_text("go to the kitchen")
+        engine._done_cb(succeeded())
+        engine.user_to_robot_text("go back")
+        remembered = planner.memories[-1][0]
+        self.assertEqual((None, "succeeded"), (remembered.steps, remembered.result))
+
+    def test_the_last_five_commands_are_kept(self):
+        planner = FakePlanner(*[FakePlan("unsupported", "No.") for _ in range(7)])
+        engine = Engine(planner)
+        for number in range(7):
+            engine.user_to_robot_text("command {}".format(number))
+        self.assertEqual(["command {}".format(n) for n in range(1, 6)], [r.command for r in planner.memories[-1]])
+
+    def test_a_long_pause_starts_without_memory(self):
+        planner = FakePlanner(FakePlan("unsupported", "No."), FakePlan("unsupported", "No."))
+        engine = Engine(planner)
+        with mock.patch.object(engine_module.time, "time", return_value=1000.0):
+            engine.user_to_robot_text("first")
+        with mock.patch.object(engine_module.time, "time", return_value=1000.0 + engine_module.MEMORY_TIMEOUT + 1):
+            engine.user_to_robot_text("much later")
+        self.assertEqual([], planner.memories[-1])
+
+    def test_forget_that_and_forget_everything(self):
+        planner = FakePlanner(*[FakePlan("unsupported", "No.") for _ in range(3)])
+        engine = Engine(planner)
+        engine.user_to_robot_text("first")
+        engine.user_to_robot_text("second")
+        engine.user_to_robot_text("Forget that!")
+        self.assertEqual(["first"], [r.command for r in engine._memory])
+        self.assertIn("I forgot: second.", engine.said)
+        engine.user_to_robot_text("forget everything")
+        engine.user_to_robot_text("third")
+        self.assertEqual([], planner.memories[-1])
+        self.assertEqual(3, len(planner.requests))  # forgetting is not planned
+
+    def test_after_forgetting_the_engine_listens_for_the_next_command(self):
+        engine = Engine(FakePlanner(FakePlan("unsupported", "No.")))
+        engine.user_to_robot_text("first")
+        with mock.patch.object(engine, "_start_wait_for_command") as wait:
+            engine.user_to_robot_text("forget everything")
+        wait.assert_called_once_with(GRAMMAR, "T")
+
+    def test_only_the_last_try_of_a_replanned_command_is_kept(self):
+        planner = FakePlanner(ok("I will get the apple.", PICK_UP_APPLE),
+                              ok("I will put it away first.", PLACE_APPLE, PICK_UP_APPLE),
+                              ok("Next.", NAVIGATE))
+        engine = Engine(planner)
+        engine.user_to_robot_text("get the apple")
+        engine._done_cb(failed(step("pick-up", "grasp_failed")))
+        engine._done_cb(succeeded())
+        engine.user_to_robot_text("next")
+        remembered = planner.memories[-1][0]
+        self.assertEqual(([{"action": "place"}, {"action": "pick-up"}], "succeeded"),
+                         (remembered.steps, remembered.result))
+
+    def test_a_question_of_the_action_server_is_not_a_task_that_ran(self):
+        planner = FakePlanner(ok("I will go.", NAVIGATE), FakePlan("unsupported", "No."), ok("Next.", NAVIGATE))
+        engine = Engine(planner)
+        engine.user_to_robot_text("go somewhere")
+        engine._done_cb(TaskOutcome(TaskOutcome.RESULT_MISSING_INFORMATION, ["Where?"], missing_field="actions[0]"))
+        engine.user_to_robot_text("never mind")
+        engine.user_to_robot_text("next")
+        self.assertEqual('not done: "No."', planner.memories[-1][0].result)
+
+
+class AnchorTests(unittest.TestCase):
+    """Anchors (3f-3): the model is told apple-1, never the world model's id, and can name it in the next command"""
+
+    def test_objects_are_told_by_their_anchors_in_memory_and_replans(self):
+        planner = FakePlanner(ok("I will get the apple.", PICK_UP_APPLE), FakePlan("unsupported", "I give up."),
+                              ok("Next.", NAVIGATE))
+        engine = Engine(planner)
+        engine.user_to_robot_text("get the apple")
+        found = StepOutcome(action="find", step=1, succeeded=True, entities=[EntityRef(id="4235abc", type="apple")])
+        grasp = StepOutcome(action="pick-up", step=1, succeeded=False, reason="grasp_failed",
+                            entities=[EntityRef(id="4235abc", type="apple")])
+        engine._done_cb(failed(found, grasp))
+        self.assertEqual(["apple-1"], [e.id for e in planner.histories[1][0].outcomes[0].entities])
+        engine.user_to_robot_text("try that apple again")
+        self.assertEqual(["apple-1"], [e.id for e in planner.memories[-1][0].outcomes[0].entities])
+        self.assertEqual(("4235abc", "apple"), engine._anchors.resolve("apple-1")[:2])
+
+    def test_an_anchor_leaves_with_the_last_command_that_mentions_it(self):
+        planner = FakePlanner(*[ok("I will get it.", PICK_UP_APPLE)] + [FakePlan("unsupported", "No.")] * 6)
+        engine = Engine(planner)
+        engine.user_to_robot_text("get the apple")
+        engine._done_cb(failed(StepOutcome(action="find", step=1, succeeded=True,
+                                           entities=[EntityRef(id="4235abc", type="apple")]),
+                               StepOutcome(action="pick-up", step=1, succeeded=False, reason="not_possible")))
+        self.assertEqual(["apple-1"], engine._anchors.names)
+        for number in range(engine_module.MEMORY_SIZE):
+            engine.user_to_robot_text("command {}".format(number))
+        self.assertEqual([], engine._anchors.names)
+
+    def test_forget_everything_forgets_the_anchors(self):
+        planner = FakePlanner(ok("I will get it.", PICK_UP_APPLE))
+        engine = Engine(planner)
+        engine.user_to_robot_text("get the apple")
+        engine._done_cb(failed(StepOutcome(action="find", step=1, succeeded=True,
+                                           entities=[EntityRef(id="4235abc", type="apple")]),
+                               StepOutcome(action="pick-up", step=1, succeeded=False, reason="not_possible")))
+        engine.user_to_robot_text("forget everything")
+        self.assertEqual([], engine._anchors.names)

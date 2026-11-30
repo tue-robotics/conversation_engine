@@ -2,6 +2,7 @@
 import json
 import os
 import random
+import time
 import yaml
 from copy import deepcopy
 
@@ -31,6 +32,15 @@ REPLAN_REASONS = (NOT_FOUND, UNREACHABLE, GRASP_FAILED, PLACE_FAILED, GRIPPER_FU
 MAX_REPLANS_WITHOUT_PROGRESS = 2
 #: Replans of one command in all
 MAX_REPLANS_PER_COMMAND = 5
+
+# Memory across commands (LLM_PLANNING_DISCUSSION.md 5d, increment 3f; decisions 23 and 34a-34k)
+#: How many earlier commands the planner is told
+MEMORY_SIZE = 5
+#: A command that comes this long (seconds, wall clock) after the last one starts with an empty memory
+MEMORY_TIMEOUT = 15 * 60
+#: What the user says (after sanitize_text) to forget the last command, or everything
+FORGET_LAST = ("forget that", "forget the last command")
+FORGET_ALL = ("forget everything", "forget all commands")
 
 
 def sanitize_text(txt):
@@ -327,6 +337,17 @@ class ConversationEngine(object):
         self._follow_ups = []
         self._question = None
         self._reset_replanning()
+        #: With the llm parser: the commands handled before, oldest first (action_server.llm.RememberedCommand), and
+        #: when the last one ended (time.time())
+        self._memory = []
+        self._memory_time = None
+        #: With the llm parser: the anchors (apple-1) of the objects memory and replans tell about
+        #: (action_server.llm.Anchors)
+        self._anchors = None
+        if self._llm_planner is not None:
+            from action_server.llm import Anchors  # here: the llm package is only needed with the llm parser
+            self._anchors = Anchors()
+        self._reset_record()
 
         rospy.loginfo("Started conversation engine with the {} parser".format(
             PARSER_LLM if self._llm_planner else PARSER_NER))
@@ -390,6 +411,10 @@ class ConversationEngine(object):
         :rtype: bool
         """
 
+        if text.strip() in FORGET_LAST + FORGET_ALL:
+            self._forget(everything=text.strip() in FORGET_ALL)
+            return True
+
         stop_words = ["stop", "cancel", "quit", "reset"]
         if any([word for word in stop_words if word in text]):
             rospy.loginfo("_handle_special_commands('{}'):".format(text))
@@ -449,7 +474,88 @@ class ConversationEngine(object):
         #: (action, reason) of the step that failed last, to see a plan fail the same way again
         self._last_failure = None
 
+    def _reset_record(self):
+        """Start the record of a command for memory: what it was, its last plan's steps, its last task, its last reply"""
+        self._record_command = None
+        #: The steps of the last plan sent (Plan.answer["steps"]); [] while the model gave none, None when the NER
+        #: parser handled the command
+        self._record_steps = []
+        self._record_outcome = None
+        self._record_reply = None
+
+    def _remember(self):
+        """
+        Keep the command that ends now in memory (with the llm parser): the last MEMORY_SIZE commands.
+
+        Example: "bring me an apple" whose find failed -> RememberedCommand(command="bring me an apple", steps=[find,
+        hand-over], outcomes=[find not_found], held=[], result="failed (not_found)").
+        """
+        if self._llm_planner is None or self._record_command is None:
+            return
+        from action_server.llm import RememberedCommand  # here: the llm package is only needed with the llm parser
+        outcome, reply = self._record_outcome, self._record_reply
+        if outcome is None:
+            result = 'not done: "{}"'.format(reply) if reply else "not done"
+        else:
+            failed = next((o for o in outcome.outcomes if not o.succeeded), None)
+            result = "succeeded" if outcome.succeeded else "failed ({})".format(
+                failed.reason if failed is not None and failed.reason else "unknown")
+            if reply:
+                result += '; then: "{}"'.format(reply)
+        outcomes, held = self._anchors.for_model(outcome.outcomes, outcome.held) if outcome is not None else ([], None)
+        self._memory = (self._memory + [RememberedCommand(
+            self._record_command, list(self._follow_ups), self._record_steps, outcomes, held, result)])[-MEMORY_SIZE:]
+        self._memory_time = time.time()
+        self._keep_anchors_of_memory()
+        rospy.loginfo("Memory: '{}' {} ({} remembered)".format(self._record_command, result, len(self._memory)))
+
+    def _forget(self, everything):
+        """Forget the last remembered command, or all of them, and tell the user"""
+        if not self._memory:
+            self._say_to_user("I do not remember any command.")
+        elif everything:
+            self._memory = []
+            self._say_to_user("I forgot everything.")
+        else:
+            forgotten = self._memory.pop()
+            self._say_to_user("I forgot: {}.".format(forgotten.command))
+        self._keep_anchors_of_memory()
+        rospy.loginfo("Memory: forgot {} ({} remembered)".format("everything" if everything else "the last command",
+                                                                  len(self._memory)))
+        if self._state.state == ConversationState.IDLE:
+            # The forgetting was the user's turn: an engine that listens for commands (GPSR) listens again
+            self._start_wait_for_command(self._grammar, self._command_target)
+
+    def _forget_after_a_pause(self):
+        """A command long after the last one (MEMORY_TIMEOUT) does not continue the earlier ones"""
+        if self._memory and time.time() - self._memory_time > MEMORY_TIMEOUT:
+            rospy.loginfo("Memory: forgot {} commands after a pause of more than {} s".format(
+                len(self._memory), MEMORY_TIMEOUT))
+            self._memory = []
+            self._keep_anchors_of_memory()
+
+    def _keep_anchors_of_memory(self):
+        """
+        Keep the anchors memory still mentions, forget the others (34m); with an empty memory the numbers start again.
+        Example: the last command that mentioned apple-1 leaves memory -> apple-1 is forgotten.
+        """
+        if self._anchors is None:
+            return
+        if not self._memory:
+            self._anchors.clear()
+            return
+        mentioned = set()
+        for remembered in self._memory:
+            for outcome in remembered.outcomes:
+                mentioned.update(e.id for e in outcome.entities)
+                mentioned.update(a for f in outcome.effects for a in f.arguments)
+            mentioned.update(h.entity.id for h in remembered.held or [])
+            mentioned.update(s.get("object") for s in remembered.steps or [])
+        self._anchors.keep(mentioned)
+
     def _start_new_conversation(self):
+        self._remember()
+        self._reset_record()
         self._state = ConversationState()
         self._latest_feedback = None
         self._command = None
@@ -464,6 +570,9 @@ class ConversationEngine(object):
         Parse text into goal semantics, send to action_server
         """
         rospy.loginfo("_handle_command('{}')".format(text))
+        self._forget_after_a_pause()
+        self._reset_record()
+        self._record_command = text
 
         if self._llm_planner is not None:
             self._command = text
@@ -479,7 +588,8 @@ class ConversationEngine(object):
         send the task, ask the user what is unclear, or tell the user why it cannot be done.
         """
         try:
-            plan = self._llm_planner.plan(self._command, self._follow_ups, self._executed)
+            plan = self._llm_planner.plan(self._command, self._follow_ups, self._executed, self._memory,
+                                          self._anchors)
         except Exception as e:
             # Whatever goes wrong with the language model, the robot has to stay in the conversation
             rospy.logerr("LLM planning of '{}' failed. {}: {}".format(self._command, type(e).__name__, e))
@@ -490,7 +600,8 @@ class ConversationEngine(object):
                 rospy.logwarn("Parsing '{}' with the NER model instead".format(command))
                 self._handle_command_with_ner(command)
             else:
-                self._say_to_user("Sorry, I could not work that out. Please give me the command again.")
+                self._record_reply = "Sorry, I could not work that out. Please give me the command again."
+                self._say_to_user(self._record_reply)
                 self._start_new_conversation()
             return
 
@@ -503,6 +614,7 @@ class ConversationEngine(object):
                 self._say_to_user(plan.reply)
             self._state.initialize_semantics(plan.recipe)
             self._running_plan = plan
+            self._record_steps = plan.answer.get("steps", [])
             self._action_client.send_async_task(str(self._state.current_semantics),
                                                 done_cb=self._done_cb,
                                                 feedback_cb=self._feedback_cb)
@@ -511,8 +623,8 @@ class ConversationEngine(object):
             self._state.wait_for_robot()
         elif plan.status == "needs_clarification":
             if len(self._follow_ups) >= MAX_FOLLOW_UPS:
-                self._say_to_user("Sorry, I still do not understand what you want. "
-                                  "Please give me the command again.")
+                self._record_reply = "Sorry, I still do not understand what you want. Please give me the command again."
+                self._say_to_user(self._record_reply)
                 self._start_new_conversation()
                 return
 
@@ -522,6 +634,7 @@ class ConversationEngine(object):
             self._on_request_missing_information(plan.reply, self._grammar, self._command_target)
         else:
             # Not something the robot can do; the reply says why
+            self._record_reply = plan.reply
             self._say_to_user(plan.reply)
             self._start_new_conversation()
 
@@ -529,6 +642,7 @@ class ConversationEngine(object):
         """
         Parse text into goal semantics with the NER model, send to action_server
         """
+        self._record_steps = None  # no plan of the model: memory keeps the outcomes per action
         try:
             ner_parser = NERParser.fromstring("")
             semantics = ner_parser.parse(self._command_target, text)
@@ -655,6 +769,11 @@ class ConversationEngine(object):
         """
         rospy.loginfo("_done_cb: Task done -> {to}".format(to=task_outcome))
         assert isinstance(task_outcome, TaskOutcome)
+        if task_outcome.result != TaskOutcome.RESULT_MISSING_INFORMATION:
+            self._record_outcome = task_outcome  # a question of the action server is not a task that ran
+            if self._anchors is not None:
+                # What the task found and handled, and where it is now (anchors, 34o)
+                self._anchors.update(self._record_steps, task_outcome.outcomes, task_outcome.held)
 
         self._latest_feedback = None
 
@@ -668,7 +787,8 @@ class ConversationEngine(object):
 
             sentence = "".join(task_outcome.messages)
             if self._command is not None and len(self._follow_ups) >= MAX_FOLLOW_UPS:
-                self._say_to_user("Sorry, I still do not know enough to do that. Please give me the command again.")
+                self._record_reply = "Sorry, I still do not know enough to do that. Please give me the command again."
+                self._say_to_user(self._record_reply)
                 self._start_new_conversation()
                 return
 
@@ -720,8 +840,8 @@ class ConversationEngine(object):
         if failed is None or failed.reason not in REPLAN_REASONS:
             return False
         from action_server.llm import ExecutedTask  # here: the llm package is only needed with the llm parser
-        self._executed.append(ExecutedTask(self._running_plan.answer.get("steps", []), list(task_outcome.outcomes),
-                                           list(task_outcome.held)))
+        outcomes, held = self._anchors.for_model(task_outcome.outcomes, task_outcome.held)  # anchors, not world ids
+        self._executed.append(ExecutedTask(self._running_plan.answer.get("steps", []), outcomes, held))
         self._running_plan = None
 
         progress = any(o.succeeded for o in task_outcome.outcomes)
