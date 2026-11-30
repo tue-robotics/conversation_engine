@@ -32,6 +32,10 @@ REPLAN_REASONS = (NOT_FOUND, UNREACHABLE, GRASP_FAILED, PLACE_FAILED, GRIPPER_FU
 MAX_REPLANS_WITHOUT_PROGRESS = 2
 #: Replans of one command in all
 MAX_REPLANS_PER_COMMAND = 5
+#: The same step failing for the same reason this many times in a row ends the command. After the second time the
+#: planner is asked once more: its instructions forbid that way a third time, so it plans another way, a help request,
+#: or gives up (LLM_PLANNING_DISCUSSION.md 5d, decision 35i)
+MAX_SAME_FAILURES = 3
 
 # Memory across commands (LLM_PLANNING_DISCUSSION.md 5d, increment 3f; decisions 23 and 34a-34k)
 #: How many earlier commands the planner is told
@@ -78,6 +82,8 @@ def describe_current_subtask(subtask, prefix=True):
     """
     to_verb = {"AnswerQuestion": "answering a question",
                "ArmGoal": "moving my arm",
+               "AskForHelp": "asking for help",
+               "CountAndTell": "counting",
                "DemoPresentation": "giving a demo",
                "Find": "finding",
                "Follow": "following",
@@ -92,6 +98,7 @@ def describe_current_subtask(subtask, prefix=True):
                "ResetWM": "resetting my world model",
                "Say": "speaking",
                "SendPicture": "sending a picture",
+               "TellNameOfPerson": "asking a name",
                "TurnTowardSound": "turning towards a sound"}
     description = to_verb.get(subtask, subtask + "ing")
 
@@ -473,6 +480,8 @@ class ConversationEngine(object):
         self._replans_without_progress = 0
         #: (action, reason) of the step that failed last, to see a plan fail the same way again
         self._last_failure = None
+        #: How many times in a row the step of _last_failure failed that way
+        self._same_failures = 0
 
     def _reset_record(self):
         """Start the record of a command for memory: what it was, its last plan's steps, its last task, its last reply"""
@@ -848,12 +857,15 @@ class ConversationEngine(object):
         if progress:
             self._replans_without_progress = 0
         failure = (failed.action, failed.reason)
-        repeated, self._last_failure = failure == self._last_failure and not progress, failure
+        self._same_failures = self._same_failures + 1 if failure == self._last_failure and not progress else 1
+        self._last_failure = failure
+        repeated = self._same_failures >= MAX_SAME_FAILURES
         if repeated or self._replans >= MAX_REPLANS_PER_COMMAND or \
                 self._replans_without_progress >= MAX_REPLANS_WITHOUT_PROGRESS:
             rospy.loginfo("No replan of '{}': {} {} {}".format(
                 self._command, failed.action, failed.reason,
-                "again" if repeated else "after {} replans".format(self._replans)))
+                "{} times in a row".format(self._same_failures) if repeated else
+                "after {} replans".format(self._replans)))
             return False
 
         self._replans += 1

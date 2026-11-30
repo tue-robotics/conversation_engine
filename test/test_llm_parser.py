@@ -222,6 +222,7 @@ from action_server_msgs.msg import EntityRef, Holding, StepOutcome  # noqa: E402
 
 PICK_UP_APPLE = {"action": "pick-up", "object": {"type": "apple"}, "source-location": {"id": "dinner_table"}}
 PLACE_APPLE = {"action": "place", "object": {"type": "apple"}, "target-location": {"id": "cabinet"}}
+ASK_FOR_HELP = {"action": "ask-for-help", "sentence": "Could you put the apple on the cabinet?"}
 
 
 def step(action, reason=""):
@@ -285,14 +286,37 @@ class ReplanningTests(unittest.TestCase):
             self.assertEqual(1, len(planner.requests), reason)
             self.assertEqual(ConversationState.IDLE, engine.state, reason)
 
-    def test_the_same_failure_twice_in_a_row_ends_the_command(self):
-        planner = FakePlanner(ok("I will get the apple.", PICK_UP_APPLE), ok("Once more.", PICK_UP_APPLE))
+    def test_after_the_same_failure_twice_the_planner_is_asked_once_more(self):
+        """35i: so that it can ask for help or choose another way; its instructions forbid that way a third time"""
+        planner = FakePlanner(ok("I will get the apple.", PICK_UP_APPLE), ok("Once more.", PICK_UP_APPLE),
+                              ok("I will ask for help.", ASK_FOR_HELP, PICK_UP_APPLE))
         engine = Engine(planner)
         engine.user_to_robot_text("get the apple")
         engine._done_cb(failed(step("pick-up", "grasp_failed")))
         engine._done_cb(failed(step("pick-up", "grasp_failed")))  # the same step fails the same way
-        self.assertEqual(2, len(planner.requests))
+        self.assertEqual(3, len(planner.requests))
+        self.assertEqual(ConversationState.WAIT_FOR_ROBOT, engine.state)
+
+    def test_the_same_failure_three_times_in_a_row_ends_the_command(self):
+        planner = FakePlanner(ok("I will get the apple.", PICK_UP_APPLE), ok("Once more.", PICK_UP_APPLE),
+                              ok("Again.", PICK_UP_APPLE))
+        engine = Engine(planner)
+        engine.user_to_robot_text("get the apple")
+        engine._done_cb(failed(step("find"), step("pick-up", "grasp_failed")))  # progress: the find succeeded
+        engine._done_cb(failed(step("pick-up", "grasp_failed")))
+        engine._done_cb(failed(step("pick-up", "grasp_failed")))
+        self.assertEqual(3, len(planner.requests))
         self.assertEqual(ConversationState.IDLE, engine.state)
+
+    def test_a_help_request_that_succeeds_is_progress(self):
+        planner = FakePlanner(ok("I will get the apple.", PICK_UP_APPLE), ok("Once more.", PICK_UP_APPLE),
+                              ok("I will ask for help.", ASK_FOR_HELP, PICK_UP_APPLE), ok("Last try.", PICK_UP_APPLE))
+        engine = Engine(planner)
+        engine.user_to_robot_text("get the apple")
+        engine._done_cb(failed(step("pick-up", "grasp_failed")))
+        engine._done_cb(failed(step("pick-up", "grasp_failed")))
+        engine._done_cb(failed(step("ask-for-help"), step("pick-up", "not_found")))  # helped, then not found
+        self.assertEqual(4, len(planner.requests))
 
     def test_two_replans_without_progress_at_most(self):
         planner = FakePlanner(*[ok("Trying.", PICK_UP_APPLE)] * 4)
