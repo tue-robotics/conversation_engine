@@ -361,13 +361,13 @@ class ConversationEngine(object):
 
     def _create_llm_planner(self):
         """
-        :return: the planner configured for action_server.llm; None, so the NER model is used, when it cannot be
-            made and llm_fallback_to_ner is set
+        :return: the planner of action_server.llm, its model configured in the bringup's llm_client.yaml; None, so the
+            NER model is used, when it cannot be made and llm_fallback_to_ner is set
         """
         try:
             # Imported here, so the engine also works with an action_server that has no llm package
             from action_server.llm import LLMPlanner
-            return LLMPlanner.from_settings()
+            return LLMPlanner.from_config()
         except Exception as e:
             if not self._llm_fallback_to_ner:
                 raise
