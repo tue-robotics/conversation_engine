@@ -277,6 +277,14 @@ class ReplanningTests(unittest.TestCase):
         self.assertEqual(["coke"], [h.entity.type for h in planner.histories[1][-1].held])
         self.assertEqual(2, len(engine.sent_recipes()))
 
+    def test_a_find_that_could_not_look_is_planned_again(self):
+        """37t: the planner looks once more at the places that failed"""
+        planner = FakePlanner(ok("I will get the apple.", PICK_UP_APPLE), ok("Once more.", PICK_UP_APPLE))
+        engine = Engine(planner)
+        engine.user_to_robot_text("get the apple")
+        engine._done_cb(failed(step("find", "perception_failed")))
+        self.assertEqual(2, len(planner.requests))
+
     def test_no_replan_after_a_cancel_a_crash_or_something_not_possible(self):
         for reason in ("cancelled", "crashed", "not_possible"):
             planner = FakePlanner(ok("I will get the apple.", PICK_UP_APPLE))

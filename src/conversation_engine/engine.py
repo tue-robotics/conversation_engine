@@ -12,8 +12,8 @@ from std_msgs.msg import String
 
 # TU/e Robotics
 from action_server import Client, TaskOutcome
-from action_server.outcomes import (GRASP_FAILED, GRIPPER_FULL, NO_ANSWER, NOT_FOUND, PERSON_LOST, PLACE_FAILED,
-                                    TIMEOUT, UNREACHABLE)
+from action_server.outcomes import (GRASP_FAILED, GRIPPER_FULL, NO_ANSWER, NOT_FOUND, PERCEPTION_FAILED, PERSON_LOST,
+                                    PLACE_FAILED, TIMEOUT, UNREACHABLE)
 from grammar_parser import cfgparser
 from ner_model.parser import NERParser
 
@@ -26,8 +26,10 @@ PARSERS = (PARSER_NER, PARSER_LLM)
 MAX_FOLLOW_UPS = 3
 
 # Replanning a command whose task failed (tue_robocup challenge_gpsr/doc/LLM_PLANNING_DISCUSSION.md 5d, increment 3e)
-#: The reasons a different plan can help with; not cancelled (the user stopped it), crashed (a bug) or not_possible
-REPLAN_REASONS = (NOT_FOUND, UNREACHABLE, GRASP_FAILED, PLACE_FAILED, GRIPPER_FULL, PERSON_LOST, NO_ANSWER, TIMEOUT)
+#: The reasons a different plan can help with; not cancelled (the user stopped it), crashed (a bug) or not_possible.
+#: perception_failed: one more look at the places that failed (LLM_PLANNING_DISCUSSION.md 37t)
+REPLAN_REASONS = (NOT_FOUND, PERCEPTION_FAILED, UNREACHABLE, GRASP_FAILED, PLACE_FAILED, GRIPPER_FULL, PERSON_LOST,
+                  NO_ANSWER, TIMEOUT)
 #: Replans in a row while no step succeeds; a step that succeeds starts the count again
 MAX_REPLANS_WITHOUT_PROGRESS = 2
 #: Replans of one command in all
