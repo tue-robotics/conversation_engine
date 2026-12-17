@@ -27,15 +27,15 @@ What turns a command into the semantics dictionary is chosen with the `parser` a
 
 | `parser` | Command | Answer to a question of the robot |
 |---|---|---|
-| `ner` (default) | The BERT model of the [ner_model](https://github.com/tue-robotics/ner_model) package, with its entity linker | Parsed with the grammar, as described above |
-| `llm` | A language model, `action_server.llm` in the [action_server](https://github.com/tue-robotics/action_server) | Given to the language model together with the command and the question; it plans the whole command again |
+| `ner` | The BERT model of the [ner_model](https://github.com/tue-robotics/ner_model) package, with its entity linker | Parsed with the grammar, as described above |
+| `llm` (default) | A language model, `action_server.llm` in the [action_server](https://github.com/tue-robotics/action_server) | Given to the language model together with the command and the question; it plans the whole command again |
 
 With `llm` the robot first says what it is going to do ("I do not have pepsi, so I will bring you a coke instead"). When a command is unclear the language model asks about it itself, and when the robot cannot do something it says why, without bothering the action_server.
 
 `~llm_fallback_to_ner` (default true) makes the engine parse a command with the NER model when the language model cannot be used: no settings, no network, or no usable plan.
 
 ```bash
-rosrun conversation_engine engine _robot:=hero _challenge:=challenge_gpsr _parser:=llm
+rosrun conversation_engine engine _robot:=hero _challenge:=challenge_gpsr
 rostopic pub -1 /user_to_robot std_msgs/String "could you get me a pepsi"
 rostopic echo /robot_to_user
 ```

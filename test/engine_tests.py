@@ -8,6 +8,7 @@ from action_server import TaskOutcome
 
 # Conversation engine
 from conversation_engine import ConversationEngine, ConversationState
+from conversation_engine.engine import PARSER_NER
 
 
 class WrappedConversationEngine(ConversationEngine):
@@ -17,7 +18,8 @@ class WrappedConversationEngine(ConversationEngine):
     def __init__(self, grammar, target):
         self.client = mock.Mock()
         self.client.send_async_task = mock.MagicMock()
-        super(WrappedConversationEngine, self).__init__(self.client, grammar, target)
+        # the grammar's flows, without a language model
+        super(WrappedConversationEngine, self).__init__(self.client, grammar, target, parser=PARSER_NER)
         self.robot_to_user_messages = []
 
     def user_to_robot_msg(self, msg):

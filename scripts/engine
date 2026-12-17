@@ -2,7 +2,7 @@
 
 import rospy
 from robocup_knowledge import knowledge_loader
-from conversation_engine import ConversationEngineUsingTopic
+from conversation_engine import DEFAULT_PARSER, ConversationEngineUsingTopic
 
 
 def main():
@@ -11,8 +11,9 @@ def main():
     command_target = rospy.get_param("~command_target", None)  # Node of the grammar tree to parse up to.
     # Challenge to load grammar and command_target from if `grammar` and `command_target` are empty
     challenge = rospy.get_param("~challenge", None)
-    # What turns a command into a task: `ner` (the NER model) or `llm` (a language model, see action_server.llm)
-    parser = rospy.get_param("~parser", "ner")
+    # What turns a command into a task: `ner` (the NER model) or `llm` (a language model, see action_server.llm);
+    # default `llm`, with the NER model as its fallback
+    parser = rospy.get_param("~parser", DEFAULT_PARSER)
     # With `llm`: parse a command with the NER model when the language model cannot be used
     llm_fallback_to_ner = rospy.get_param("~llm_fallback_to_ner", True)
 

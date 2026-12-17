@@ -186,7 +186,13 @@ class LLMParserTests(unittest.TestCase):
 
 
 class ParserChoiceTests(unittest.TestCase):
-    def test_ner_parser_is_the_default_and_never_calls_a_planner(self):
+    def test_llm_parser_is_the_default(self):
+        planner = mock.Mock()
+        with mock.patch.object(ConversationEngine, "_create_llm_planner", return_value=planner):
+            engine = ConversationEngine(mock.Mock(), GRAMMAR, "T")
+        self.assertIs(planner, engine._llm_planner)
+
+    def test_ner_parser_never_calls_a_planner(self):
         class NerEngine(ConversationEngine):
             said = []
 
@@ -194,7 +200,7 @@ class ParserChoiceTests(unittest.TestCase):
                 self.said.append(message)
 
         client = mock.Mock()
-        engine = NerEngine(client, GRAMMAR, "T", give_examples=False)
+        engine = NerEngine(client, GRAMMAR, "T", give_examples=False, parser="ner")
         with mock.patch.object(engine_module, "NERParser") as ner:
             ner.fromstring.return_value.parse.return_value = {"actions": [NAVIGATE]}
             engine.user_to_robot_text("go to the kitchen")

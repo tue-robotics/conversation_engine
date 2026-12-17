@@ -21,6 +21,8 @@ from ner_model.parser import NERParser
 PARSER_NER = "ner"  # the BERT model of the ner_model package, with its entity linker
 PARSER_LLM = "llm"  # a language model, action_server.llm
 PARSERS = (PARSER_NER, PARSER_LLM)
+#: The parser when none is chosen: the language model, the NER model its fallback (llm_fallback_to_ner)
+DEFAULT_PARSER = PARSER_LLM
 
 #: With the llm parser: how many questions are asked about one command before giving up
 MAX_FOLLOW_UPS = 3
@@ -294,7 +296,7 @@ class ConversationEngine(object):
     - user_to_robot_text to accept text from the user
     """
 
-    def __init__(self, action_client, grammar, command_target, give_examples=True, parser=PARSER_NER,
+    def __init__(self, action_client, grammar, command_target, give_examples=True, parser=DEFAULT_PARSER,
                  llm_fallback_to_ner=True, llm_planner=None):
         """
         Initialize a new ConversationEngine for the given robot, using some grammar with a command_target.
@@ -314,7 +316,7 @@ class ConversationEngine(object):
             These are randomly generated from the active part of the grammar
         :type give_examples: bool
         :param parser: what turns a command into a task for the action server: PARSER_NER (the NER model) or
-            PARSER_LLM (a language model, see action_server.llm)
+            PARSER_LLM (a language model, see action_server.llm); default DEFAULT_PARSER
         :type parser: str
         :param llm_fallback_to_ner: with the llm parser, parse a command with the NER model when the language model
             cannot be used
@@ -950,7 +952,7 @@ class ConversationEngine(object):
 
 
 class ConversationEngineUsingTopic(ConversationEngine):
-    def __init__(self, robot_name, grammar, command_target, parser=PARSER_NER, llm_fallback_to_ner=True):
+    def __init__(self, robot_name, grammar, command_target, parser=DEFAULT_PARSER, llm_fallback_to_ner=True):
 
         client = Client(robot_name)
 
